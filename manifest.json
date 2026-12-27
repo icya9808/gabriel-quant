@@ -1,0 +1,24 @@
+{
+  "name": "GABRIEL QUANT — 모바일 AI 주식 조건검색기",
+  "short_name": "GABRIEL QUANT",
+  "description": "국내 44·미국 16 실측 일봉 기반 모바일 AI 조건검색기 (Stage B 참고 통계)",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F4F6F9",
+  "theme_color": "#FFFFFF",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-180.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
