@@ -1,8 +1,8 @@
-"""Standalone GitHub Actions updater for GABRIEL QUANT (zero API keys required).
-Reads the 60-ticker universe from data/screener_data.json, fetches latest daily OHLCV
-via yfinance (.KS / .KQ for KR, raw ticker for US), recalculates 12 SMAs, indicators,
-S1-S7 & D1-D6 proxy presets, REV112 preset, 100-pt scores (real-time flows kept honestly 0),
-and empirical 1/2/3/5/10d probabilities (sum=100%), then updates data/screener_data.json.
+"""Standalone GitHub Actions updater for GABRIEL QUANT with safe KIS Open API integration.
+- Reads KIS_APP_KEY / KIS_APP_SECRET strictly from environment variables (never logged or saved).
+- If keys are missing or any KIS call fails, gracefully falls back to yfinance EOD data.
+- Never double-counts foreign net buy and program net buy.
+- Preserves existing screener_data.json schema, 100-pt score vs probability separation, and US stocks.
 """
 from datetime import datetime, timezone, timedelta
 import json
@@ -10,6 +10,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import yfinance as yf
+
+try:
+    from kis_client import KISClient
+except ImportError:
+    from scripts.kis_client import KISClient
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_PATH = ROOT / "data" / "screener_data.json"
@@ -148,12 +153,47 @@ def fetch_df(sym: str) -> pd.DataFrame | None:
         return None
 
 
-def update_one(old: dict, raw_df: pd.DataFrame, sector_rank: dict, mkt_regime: str) -> dict:
+def update_one(old: dict, raw_df: pd.DataFrame, sector_rank: dict, mkt_regime: str, kis_snap: dict | None = None) -> dict:
     df = compute_indicators(raw_df)
     last, prev = df.iloc[-1], df.iloc[-2]
     grp = old["group"]
     close = float(last["close"])
     chg_pct = float(last["change_pct"])
+    vol = int(last["volume"])
+    tval = round(float(last["est_trading_value"]), 0)
+    price_source = "yfinance"
+
+    # Overlay verified KIS live quote if available (never breaks historical indicators)
+    kis_meta = {"connected": False, "source": "미연동"}
+    if kis_snap and grp == "KR":
+        kp = kis_snap.get("price") or {}
+        if kp.get("price"):
+            close = float(kp["price"])
+            if kp.get("chg_pct") is not None:
+                chg_pct = float(kp["chg_pct"])
+            if kp.get("volume") is not None:
+                vol = int(kp["volume"])
+            if kp.get("tval") is not None:
+                tval = int(kp["tval"])
+            price_source = "KIS_FHKST01010100"
+        inv = kis_snap.get("investor")
+        prog = kis_snap.get("program")
+        ccnl = kis_snap.get("ccnl")
+        kis_meta = {
+            "connected": bool(kp.get("price") or inv or prog or ccnl),
+            "price_source": price_source,
+            "strength_pct": ccnl.get("strength_pct") if ccnl else None,
+            "strength_tr_id": ccnl.get("tr_id") if ccnl else None,
+            "frgn_ntby_qty": inv.get("frgn_ntby_qty") if inv else None,
+            "orgn_ntby_qty": inv.get("orgn_ntby_qty") if inv else None,
+            "prsn_ntby_qty": inv.get("prsn_ntby_qty") if inv else None,
+            "investor_tr_id": inv.get("tr_id") if inv else None,
+            "investor_date": inv.get("date") if inv else None,
+            "pgtr_ntby_qty": prog.get("pgtr_ntby_qty") if prog else None,
+            "program_tr_id": prog.get("tr_id") if prog else None,
+            "note": "외국인·프로그램 순매수 중복 합산 금지",
+        }
+
     rvol = float(last["rvol"]) if np.isfinite(last["rvol"]) else 1.0
     smas, sma_gaps = {}, {}
     for w in SMAS:
@@ -194,12 +234,16 @@ def update_one(old: dict, raw_df: pd.DataFrame, sector_rank: dict, mkt_regime: s
     sec_info = sector_rank.get(old["sector"], {"rank": old["sector_rank"], "total": 10, "ret5d": 0.0})
     sec_top = sec_info["rank"] <= max(2, int(np.ceil(sec_info["total"] * 0.35)))
 
+    # S6 strictly checks verified investor flow (no double counting foreign + program!)
+    frgn_q = kis_meta.get("frgn_ntby_qty")
+    orgn_q = kis_meta.get("orgn_ntby_qty")
+    s6 = bool(frgn_q is not None and orgn_q is not None and frgn_q > 0 and orgn_q > 0)
+
     s1 = (ret_60d <= -8.0) and (rsi <= 52.0) and (close >= (smas["20"] or close) or macd_hist > float(prev["macd_hist"]))
     s2 = gt(5, 25) and (gap_5_25 is not None and 0.0 <= gap_5_25 <= 6.0) and (sma_gaps.get("20") is not None and -2.5 <= sma_gaps["20"] <= 3.0) and (s25_slope >= -0.3)
     s3 = bull_short and (close >= (smas["20"] or 0)) and (40.0 <= rsi <= 68.0)
     s4 = (obv_bull_div or (bb_bw <= 16.0 and box_20 <= 15.0)) and (rvol >= 0.85)
     s5 = (ma_conv <= 8.0 or long_conv <= 12.0) and (close >= (smas["20"] or close))
-    s6 = False
     s7 = sec_top and (sec_info["ret5d"] > 0) and (ret_20d <= 18.0)
     d1 = (rvol >= 1.5) and (chg_pct >= 1.0)
     d2 = (chg_pct >= 1.2) and (close >= float(last["open"])) and (rvol >= 1.2)
@@ -208,13 +252,23 @@ def update_one(old: dict, raw_df: pd.DataFrame, sector_rank: dict, mkt_regime: s
     d5 = (ret_5d >= 2.0) and (chg_pct >= -2.5) and (close >= (smas["5"] or 0)) and (rvol >= 0.9)
     d6 = (rvol >= 1.6) and (chg_pct <= -1.0) and (rsi <= 55.0)
 
+    # Keep score strictly separated from empirical probabilities (flow bonus only if verified from KIS)
     sc_chart = min(25, (8 if bull_short else (5 if gt(5, 20) else 0)) + (5 if 42 <= rsi <= 63 else (4 if 30 <= rsi < 42 else 0)) + (4 if macd_hist > 0 else 0) + (4 if obv_bull_div else 0) + (4 if ichi_pos == "구름상단" or pcloud_above else 0))
+    sc_flow = 0
+    if frgn_q is not None and orgn_q is not None:
+        if frgn_q > 0 and orgn_q > 0:
+            sc_flow = 20
+        elif frgn_q > 0 or orgn_q > 0:
+            sc_flow = 10
     sc_vol = min(15, int(round(min(rvol, 2.5) / 2.5 * 11)) + (4 if obv_chg_20d > 0 else 0))
     sc_sec = 13 if sec_info["rank"] <= 2 else (10 if sec_top else (6 if sec_info["ret5d"] > 0 else 3))
     sc_mkt = 8 if mkt_regime == "상승" else (5 if mkt_regime == "중립" else 2)
     sc_news = old["scores"]["swing_parts"].get("news", 4)
-    swing_raw = sc_chart + sc_vol + sc_sec + sc_mkt + sc_news
-    swing_norm = round(swing_raw / 75.0 * 100.0, 1)
+    has_flow = frgn_q is not None and orgn_q is not None
+    swing_max_avail = 100 if has_flow else 75
+    swing_raw = sc_chart + sc_flow + sc_vol + sc_sec + sc_mkt + sc_news
+    swing_norm = round(swing_raw / swing_max_avail * 100.0, 1)
+
     dt_raw = min(25, int(round(min(rvol, 2.5) / 2.5 * 25))) + ((12 if chg_pct > 0 else 4) + (8 if close >= (smas["5"] or 0) else 2) + (5 if close >= float(last["open"]) else 0)) + ((10 if close >= hi20 * 0.985 else 4) + (5 if d1 or d5 else 0)) + (8 if sec_top else 4) + old["scores"]["dt_parts"].get("news", 2)
     dt_norm = round(dt_raw / 80.0 * 100.0, 1)
 
@@ -230,15 +284,22 @@ def update_one(old: dict, raw_df: pd.DataFrame, sector_rank: dict, mkt_regime: s
         "as_of": str(last["date"]), "rows": int(len(df)),
         "close": round_price(close, grp), "chg_pct": round(chg_pct, 2),
         "ret_5d": round(ret_5d, 2), "ret_20d": round(ret_20d, 2), "ret_60d": round(ret_60d, 2),
-        "volume": int(last["volume"]), "tval": round(float(last["est_trading_value"]), 0), "rvol": round(rvol, 2),
+        "volume": vol, "tval": tval, "rvol": round(rvol, 2),
+        "price_source": price_source,
+        "kis": kis_meta,
+        "flow_status": (
+            f"KIS 실측 ({kis_meta.get('investor_tr_id')})"
+            if has_flow
+            else ("미확보 (KRX/한투 API 필요)" if grp == "KR" else "미확보 (SEC 13F 분기)")
+        ),
         "smas": smas, "sma_gaps": sma_gaps, "gap_5_25": gap_5_25, "ma_conv_pct": ma_conv, "long_conv_pct": long_conv,
         "bull_short": bull_short, "bull_long": bull_long, "rev_112_224_448": rev_112, "near_112": near_112, "rev_112_near": rev_112 and near_112,
         "rsi14": rsi, "macd_hist": macd_hist, "obv_bull_div": obv_bull_div, "obv_chg_20d_pos": bool(obv_chg_20d > 0),
         "bb_bw": bb_bw, "atr": round_price(atr, grp), "ichi_pos": ichi_pos, "pcloud_above": pcloud_above, "pcloud_break": pcloud_break,
         "presets": {"S1": s1, "S2": s2, "S3": s3, "S4": s4, "S5": s5, "S6": s6, "S7": s7, "D1": d1, "D2": d2, "D3": d3, "D4": d4, "D5": d5, "D6": d6, "REV112": rev_112 and near_112, "REV112_ALL": rev_112},
         "scores": {
-            "swing_raw": swing_raw, "swing_max_avail": 75, "swing_norm": swing_norm,
-            "swing_parts": {"chart": sc_chart, "flow": 0, "vol": sc_vol, "sector": sc_sec, "market": sc_mkt, "news": sc_news},
+            "swing_raw": swing_raw, "swing_max_avail": swing_max_avail, "swing_norm": swing_norm,
+            "swing_parts": {"chart": sc_chart, "flow": sc_flow, "vol": sc_vol, "sector": sc_sec, "market": sc_mkt, "news": sc_news},
             "dt_raw": dt_raw, "dt_max_avail": 80, "dt_norm": dt_norm,
             "dt_parts": {**old["scores"]["dt_parts"], "exec": 0},
         },
@@ -257,7 +318,14 @@ def update_one(old: dict, raw_df: pd.DataFrame, sector_rank: dict, mkt_regime: s
 def main():
     bundle = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     stocks = bundle["stocks"]
+
+    kis = KISClient()
+    kis_enabled = kis.configured and kis.ensure_token()
+    today_ymd = datetime.now(KST).strftime("%Y%m%d")
+    print(f"KIS status: {'CONNECTED' if kis_enabled else 'FALLBACK (missing keys or auth failed)'}")
+
     dfs = {}
+    kis_snaps = {}
     for s in stocks:
         sym = yf_symbol(s["code"], s["market"], s["group"])
         df = fetch_df(sym)
@@ -266,6 +334,10 @@ def main():
             print(f"OK {s['code']} ({sym}): {df['date'].iloc[-1]} close={df['close'].iloc[-1]:.2f}")
         else:
             print(f"KEEP PRIOR {s['code']} ({sym})")
+        if kis_enabled and s["group"] == "KR":
+            snap = kis.fetch_kr_snapshot(s["code"], today_ymd)
+            if snap.get("price") or snap.get("investor") or snap.get("program") or snap.get("ccnl"):
+                kis_snaps[s["code"]] = snap
 
     def calc_sectors(grp):
         sec_acc = {}
@@ -305,11 +377,13 @@ def main():
         if s["code"] in dfs:
             rmap = kr_map if s["group"] == "KR" else us_map
             reg = kr_reg if s["group"] == "KR" else us_reg
-            new_stocks.append(update_one(s, dfs[s["code"]], rmap, reg))
+            new_stocks.append(update_one(s, dfs[s["code"]], rmap, reg, kis_snaps.get(s["code"])))
         else:
             new_stocks.append(s)
 
     bundle["generated_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M KST")
+    bundle["kis_connected"] = bool(kis_enabled and len(kis_snaps) > 0)
+    bundle["kis_updated_kr_count"] = len(kis_snaps)
     bundle["stocks"] = new_stocks
     if kr_secs: bundle["sectors"]["KR"] = kr_secs
     if us_secs: bundle["sectors"]["US"] = us_secs
@@ -319,7 +393,7 @@ def main():
     bundle["universe"]["us_as_of"] = max(s["as_of"] for s in new_stocks if s["group"] == "US")
 
     DATA_PATH.write_text(json.dumps(bundle, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"Updated {DATA_PATH} ({len(dfs)}/{len(stocks)} refreshed)")
+    print(f"Updated {DATA_PATH} (yfinance: {len(dfs)}/{len(stocks)}, KIS KR: {len(kis_snaps)})")
 
 
 if __name__ == "__main__":
