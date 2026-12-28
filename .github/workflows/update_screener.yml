@@ -26,7 +26,10 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Refresh 60-stock EOD data via yfinance
+      - name: Refresh 60-stock data (KIS Open API server-side + yfinance fallback)
+        env:
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
         run: python scripts/update_screener.py
 
       - name: Commit & push if data changed
